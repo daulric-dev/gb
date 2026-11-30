@@ -33,7 +33,7 @@ jobs:
       tag: ${{ steps.check.outputs.tag }}
       release_id: ${{ steps.draft.outputs.release_id }}
     steps:
-      - name: Determine release publishing
+      - name: Determine Release Publishing
         id: check
         shell: bash
         run: |
@@ -56,12 +56,17 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.check.outputs.tag }}
         run: |
-          gh release create "$TAG" --draft --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
-            --title "Gradebook Manager $TAG" \
-            --notes "Automated multi-platform release of Gradebook Manager."
-          id=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
-            --jq ".[] | select(.tag_name==\"$TAG\" and .draft==true) | .id" | head -n1)
+          id=$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" \
+            -f tag_name="$TAG" \
+            -f target_commitish="$GITHUB_SHA" \
+            -f name="Gradebook Manager $TAG" \
+            -f body="Automated multi-platform release of Gradebook Manager." \
+            -F draft=true \
+            --jq .id)
+          if [ -z "$id" ]; then
+            echo "Failed to create draft release" >&2
+            exit 1
+          fi
           echo "release_id=$id" >> "$GITHUB_OUTPUT"
 
   build-manager:
@@ -107,14 +112,23 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
 
-      - name: Install dependencies
+      - name: Install Dependencies
         working-directory: ./manager
         run: bun install --frozen-lockfile
+
+      - name: Verify Release ID
+        if: needs.prepare.outputs.should_release == 'true'
+        shell: bash
+        run: |
+          if [ -z "${{ needs.prepare.outputs.release_id }}" ]; then
+            echo "release_id is empty" >&2
+            exit 1
+          fi
 
       - name: Build and Package with Tauri Action
         uses: tauri-apps/tauri-action@v0
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
         with:
           projectPath: ./manager
           tauriScript: bunx tauri
@@ -122,13 +136,20 @@ jobs:
           releaseId: ${{ needs.prepare.outputs.release_id }}
 
   publish:
-    name: Publish Release
+    name: Publish release
     needs: [prepare, build-manager]
     if: needs.prepare.outputs.should_release == 'true'
     runs-on: ubuntu-22.04
     steps:
-      - name: Publish draft
+      - name: Publish Draft
         env:
-          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag }}
-        run: gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"
+        run: |
+          count=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets | length')
+          echo "Assets attached: $count"
+          if [ "$count" -lt 3 ]; then
+            echo "Too few assets; not publishing." >&2
+            exit 1
+          fi
+          gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"
