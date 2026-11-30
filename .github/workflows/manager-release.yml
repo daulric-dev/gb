@@ -4,13 +4,12 @@ on:
   push:
     tags:
       - "manager-v*.*.*"
-      - "manager-v*"
   workflow_dispatch:
     inputs:
       publish_release:
-        description: "Publish as GitHub Release (true/false)"
+        description: "Publish as GitHub Release"
         required: false
-        default: "false"
+        default: false
         type: boolean
       version_tag:
         description: "Release tag name (e.g. manager-v0.1.0)"
@@ -26,8 +25,48 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  prepare:
+    name: Prepare release
+    runs-on: ubuntu-22.04
+    outputs:
+      should_release: ${{ steps.check.outputs.should_release }}
+      tag: ${{ steps.check.outputs.tag }}
+      release_id: ${{ steps.draft.outputs.release_id }}
+    steps:
+      - name: Determine release publishing
+        id: check
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          elif [[ "${{ inputs.publish_release }}" == "true" ]]; then
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "tag=${{ inputs.version_tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "tag=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create draft release
+        id: draft
+        if: steps.check.outputs.should_release == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.check.outputs.tag }}
+        run: |
+          gh release create "$TAG" --draft --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Gradebook Manager $TAG" \
+            --notes "Automated multi-platform release of Gradebook Manager."
+          id=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+            --jq ".[] | select(.tag_name==\"$TAG\" and .draft==true) | .id" | head -n1)
+          echo "release_id=$id" >> "$GITHUB_OUTPUT"
+
   build-manager:
     name: Build (${{ matrix.platform.name }})
+    needs: prepare
     runs-on: ${{ matrix.platform.os }}
     strategy:
       fail-fast: false
@@ -50,7 +89,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: "1.4.4"
+          bun-version: latest
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -68,24 +107,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
 
-      - name: Install Node / Bun dependencies
+      - name: Install dependencies
         working-directory: ./manager
         run: bun install --frozen-lockfile
-
-      - name: Determine release publishing
-        id: release_check
-        shell: bash
-        run: |
-          if [[ "${{ github.event_name }}" == "push" && "${{ github.ref }}" == refs/tags/manager-v* ]]; then
-            echo "should_release=true" >> "$GITHUB_OUTPUT"
-            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
-          elif [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.publish_release }}" == "true" ]]; then
-            echo "should_release=true" >> "$GITHUB_OUTPUT"
-            echo "tag=${{ inputs.version_tag }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "should_release=false" >> "$GITHUB_OUTPUT"
-            echo "tag=manager-v0.1.0" >> "$GITHUB_OUTPUT"
-          fi
 
       - name: Build and Package with Tauri Action
         uses: tauri-apps/tauri-action@v0
@@ -93,21 +117,18 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           projectPath: ./manager
+          tauriScript: bunx tauri
           args: ${{ matrix.platform.args }}
-          tagName: ${{ steps.release_check.outputs.tag }}
-          releaseName: "Gradebook Manager ${{ steps.release_check.outputs.tag }}"
-          releaseBody: "Automated multi-platform release of Gradebook Manager portable desktop application."
-          releaseDraft: false
-          prerelease: false
-          includeRelease: ${{ steps.release_check.outputs.should_release == 'true' }}
+          releaseId: ${{ needs.prepare.outputs.release_id }}
 
-      - name: Upload bundle artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: gradebook-manager-${{ matrix.platform.name }}
-          path: |
-            manager/src-tauri/target/**/bundle/
-            manager/src-tauri/target/release/*.exe
-            manager/src-tauri/target/release/*.AppImage
-            manager/src-tauri/target/release/gradebook-manager
-          if-no-files-found: warn
+  publish:
+    name: Publish Release
+    needs: [prepare, build-manager]
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Publish draft
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"
