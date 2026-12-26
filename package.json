@@ -50,6 +50,11 @@
         "deepmerge": "4.1.2",
         "glob": "^14.0.3",
         "minimatch": "^11.0.3",
-        "effect": "3.22.1"
+        "effect": "3.22.1",
+        "mysql2": "^3.25.0",
+        "terser": "^5.51.3",
+        "css-select": "^7.0.0",
+        "css-what": "^8.1.0",
+        "domutils": "^4.1.0"
     }
 }
